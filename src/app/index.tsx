@@ -1,3 +1,4 @@
+import { Session } from '@supabase/supabase-js';
 import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
@@ -15,85 +16,144 @@ type Note = {
   content: string;
 };
 
-// Dijelimo početno povezivanje kako se anonimna prijava ne bi pokrenula više puta.
-let connection: Promise<string> | undefined;
-
-function connect() {
-  if (!connection) {
-    connection = (async () => {
-      const { data, error } = await supabase.auth.getSession();
-      if (error) throw error;
-
-      // Ako sesija već postoji, koristimo isti korisnički identitet.
-      if (data.session) {
-        return data.session.user.id;
-      }
-
-      // Prvi posjet: kreira se anonimni korisnik bez zaslona za prijavu.
-      const result = await supabase.auth.signInAnonymously();
-      if (result.error) throw result.error;
-      if (!result.data.user) {
-        throw new Error('Povezivanje nije uspjelo. Pokušaj ponovno.');
-      }
-
-      return result.data.user.id;
-    })().catch((error: unknown) => {
-      connection = undefined;
-      throw error;
-    });
-  }
-
-  return connection;
-}
+type AuthMode = 'login' | 'register';
 
 export default function Index() {
+  const [session, setSession] = useState<Session | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [authMode, setAuthMode] = useState<AuthMode>('login');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
   const [notes, setNotes] = useState<Note[]>([]);
   const [content, setContent] = useState('');
-  const [userId, setUserId] = useState('');
-  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
+  const [isDark, setIsDark] = useState(false);
 
-  // Pri otvaranju aplikacije poveži se sa Supabaseom i učitaj spremljene bilješke.
+  const colors = {
+    background: isDark ? '#121212' : '#f2f2f2',
+    surface: isDark ? '#1e1e1e' : '#ffffff',
+    text: isDark ? '#f5f5f5' : '#111111',
+    secondary: isDark ? '#aaaaaa' : '#666666',
+    border: isDark ? '#444444' : '#bdbdbd',
+    card: isDark ? '#292929' : '#eef2f8',
+    button: isDark ? '#eeeeee' : '#262626',
+    buttonText: isDark ? '#111111' : '#ffffff',
+  };
+
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data, error }) => {
+      if (error) setMessage(error.message);
+      setSession(data.session);
+      setLoading(false);
+    });
+
+    const { data: listener } = supabase.auth.onAuthStateChange(
+      (_event, newSession) => setSession(newSession)
+    );
+
+    return () => listener.subscription.unsubscribe();
+  }, []);
+
   useEffect(() => {
     let active = true;
 
     async function loadNotes() {
-      try {
-        const id = await connect();
-        const { data, error } = await supabase
-          .from('notes')
-          .select('id, content')
-          .eq('user_id', id);
-
-        if (error) throw error;
-
-        if (active) {
-          setUserId(id);
-          setNotes(data ?? []);
-        }
-      } catch (error: unknown) {
-        if (active) {
-          setMessage(
-            error instanceof Error
-              ? error.message
-              : 'Učitavanje bilješki nije uspjelo.'
-          );
-        }
-      } finally {
-        if (active) setLoading(false);
+      if (!session?.user) {
+        setNotes([]);
+        return;
       }
+
+      setLoading(true);
+      setMessage('');
+
+      const { data, error } = await supabase
+        .from('notes')
+        .select('id, content')
+        .eq('user_id', session.user.id)
+        .order('id', { ascending: false });
+
+      if (!active) return;
+
+      if (error) setMessage(error.message);
+      else setNotes(data ?? []);
+
+      setLoading(false);
     }
 
     loadNotes();
     return () => {
       active = false;
     };
-  }, []);
+  }, [session?.user.id]);
+
+  async function handleAuth() {
+    const cleanEmail = email.trim().toLowerCase();
+
+    if (!cleanEmail || !password) {
+      setMessage('Unesi e-mail i lozinku.');
+      return;
+    }
+    if (password.length < 6) {
+      setMessage('Lozinka mora imati najmanje 6 znakova.');
+      return;
+    }
+
+    setAuthBusy(true);
+    setMessage('');
+
+    try {
+      if (authMode === 'register') {
+        const { data, error } = await supabase.auth.signUp({
+          email: cleanEmail,
+          password,
+        });
+        if (error) throw error;
+
+        if (!data.session) {
+          setMessage('Registracija je uspješna! Provjeri e-mail i potvrdi račun.');
+        } else {
+          setMessage('Račun je uspješno kreiran.');
+        }
+      } else {
+        const { error } = await supabase.auth.signInWithPassword({
+          email: cleanEmail,
+          password,
+        });
+        if (error) throw error;
+      }
+    } catch (error: unknown) {
+      setMessage(error instanceof Error ? error.message : 'Došlo je do pogreške.');
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleGoogleLogin() {
+    setAuthBusy(true);
+    setMessage('');
+
+    try {
+      const redirectTo =
+        typeof window !== 'undefined' ? window.location.origin : undefined;
+
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: { redirectTo },
+      });
+      if (error) throw error;
+    } catch (error: unknown) {
+      setMessage(
+        error instanceof Error ? error.message : 'Google prijava nije uspjela.'
+      );
+      setAuthBusy(false);
+    }
+  }
 
   async function saveNote() {
     const text = content.trim();
-    if (!text || !userId || saving) return;
+    if (!text || !session?.user || saving) return;
 
     setSaving(true);
     setMessage('');
@@ -101,106 +161,215 @@ export default function Index() {
     try {
       const { data, error } = await supabase
         .from('notes')
-        .insert({
-          content: text,
-          user_id: userId,
-        })
+        .insert({ content: text, user_id: session.user.id })
         .select('id, content')
         .single();
 
       if (error) throw error;
-
       setNotes((previous) => [data, ...previous]);
       setContent('');
     } catch (error: unknown) {
-      setMessage(
-        error instanceof Error
-          ? error.message
-          : 'Spremanje bilješke nije uspjelo.'
-      );
+      setMessage(error instanceof Error ? error.message : 'Spremanje nije uspjelo.');
     } finally {
       setSaving(false);
     }
   }
 
-  const buttonDisabled = !userId || !content.trim() || saving;
+  async function handleLogout() {
+    const { error } = await supabase.auth.signOut();
+    if (error) {
+      setMessage(error.message);
+    } else {
+      setEmail('');
+      setPassword('');
+      setMessage('');
+    }
+  }
 
-  return (
-    <ScrollView
-      style={styles.screen}
-      contentContainerStyle={styles.container}
-      keyboardShouldPersistTaps="handled"
-    >
-      <Text style={styles.heading}>My Notes</Text>
+  function ThemeButton() {
+    return (
+      <Pressable
+        onPress={() => setIsDark((previous) => !previous)}
+        style={[styles.themeButton, { borderColor: colors.border }]}
+      >
+        <Text style={{ color: colors.text, fontWeight: '600' }}>
+          {isDark ? '☀ Light mode' : '☾ Dark mode'}
+        </Text>
+      </Pressable>
+    );
+  }
 
-      {loading ? (
-        <View style={styles.loading}>
-          <ActivityIndicator size="small" color="#555555" />
-          <Text style={styles.loadingText}>Loading notes...</Text>
-        </View>
-      ) : (
-        <>
+  if (loading) {
+    return (
+      <View style={[styles.center, { backgroundColor: colors.background }]}>
+        <ActivityIndicator size="large" color={colors.text} />
+      </View>
+    );
+  }
+
+  if (!session) {
+    return (
+      <View style={[styles.screen, { backgroundColor: colors.background }]}>
+        <View style={styles.authContainer}>
+          <View style={styles.authHeader}>
+            <Text style={[styles.heading, { color: colors.text }]}>My Notes</Text>
+            <ThemeButton />
+          </View>
+
+          <Text style={[styles.subheading, { color: colors.text }]}>
+            {authMode === 'login' ? 'Login' : 'Create account'}
+          </Text>
+
           <TextInput
-            style={styles.input}
-            placeholder="Write a note..."
-            placeholderTextColor="#858585"
-            value={content}
-            onChangeText={setContent}
-            multiline
-            textAlignVertical="top"
-            editable={!!userId && !saving}
-            accessibilityLabel="Write a note"
+            style={[styles.input, {
+              backgroundColor: colors.surface,
+              color: colors.text,
+              borderColor: colors.border,
+            }]}
+            placeholder="E-mail"
+            placeholderTextColor={colors.secondary}
+            value={email}
+            onChangeText={setEmail}
+            keyboardType="email-address"
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+
+          <TextInput
+            style={[styles.input, {
+              backgroundColor: colors.surface,
+              color: colors.text,
+              borderColor: colors.border,
+            }]}
+            placeholder="Password"
+            placeholderTextColor={colors.secondary}
+            value={password}
+            onChangeText={setPassword}
+            secureTextEntry
+            autoCapitalize="none"
           />
 
           <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ disabled: buttonDisabled }}
-            onPress={saveNote}
-            disabled={buttonDisabled}
-            style={({ pressed }) => [
+            style={[
               styles.saveButton,
-              buttonDisabled && styles.saveButtonDisabled,
-              pressed && !buttonDisabled && styles.saveButtonPressed,
+              { backgroundColor: colors.button },
+              authBusy && styles.disabled,
             ]}
+            onPress={handleAuth}
+            disabled={authBusy}
           >
-            <Text
-              style={[
-                styles.saveButtonText,
-                buttonDisabled && styles.saveButtonTextDisabled,
-              ]}
-            >
-              {saving ? 'SAVING...' : 'SAVE NOTE'}
+            <Text style={[styles.saveButtonText, { color: colors.buttonText }]}>
+              {authBusy ? 'PLEASE WAIT...' : authMode === 'login' ? 'LOGIN' : 'REGISTER'}
             </Text>
           </Pressable>
 
-          <Text style={styles.subheading}>Saved notes</Text>
+          <Text style={[styles.orText, { color: colors.secondary }]}>OR</Text>
 
-          {notes.length === 0 ? (
-            <Text style={styles.emptyText}>
-              No saved notes yet. Write your first note above.
+          <Pressable
+            style={[
+              styles.googleButton,
+              { backgroundColor: colors.surface, borderColor: colors.border },
+              authBusy && styles.disabled,
+            ]}
+            onPress={handleGoogleLogin}
+            disabled={authBusy}
+          >
+            <Text style={[styles.googleText, { color: colors.text }]}>
+              🌐 Continue with Google
             </Text>
-          ) : (
-            <View style={styles.notesList}>
-              {notes.map((note) => (
-                <View key={note.id} style={styles.noteCard}>
-                  <Text style={styles.noteText}>{note.content}</Text>
-                </View>
-              ))}
+          </Pressable>
+
+          <Pressable
+            onPress={() => {
+              setAuthMode(authMode === 'login' ? 'register' : 'login');
+              setMessage('');
+            }}
+          >
+            <Text style={[styles.switchText, { color: colors.secondary }]}>
+              {authMode === 'login'
+                ? "Don't have an account? Register"
+                : 'Already have an account? Login'}
+            </Text>
+          </Pressable>
+
+          {!!message && <Text style={styles.message}>{message}</Text>}
+        </View>
+      </View>
+    );
+  }
+
+  return (
+    <ScrollView
+      style={[styles.screen, { backgroundColor: colors.background }]}
+      contentContainerStyle={styles.container}
+      keyboardShouldPersistTaps="handled"
+    >
+      <View style={styles.header}>
+        <Text style={[styles.heading, { color: colors.text }]}>My Notes</Text>
+        <View style={styles.headerActions}>
+          <ThemeButton />
+          <Pressable onPress={handleLogout}>
+            <Text style={styles.logout}>LOGOUT</Text>
+          </Pressable>
+        </View>
+      </View>
+
+      <Text style={[styles.userEmail, { color: colors.secondary }]}>
+        {session.user.email}
+      </Text>
+
+      <TextInput
+        style={[styles.noteInput, {
+          backgroundColor: colors.surface,
+          color: colors.text,
+          borderColor: colors.border,
+        }]}
+        placeholder="Write a note..."
+        placeholderTextColor={colors.secondary}
+        value={content}
+        onChangeText={setContent}
+        multiline
+        textAlignVertical="top"
+      />
+
+      <Pressable
+        style={[
+          styles.saveButton,
+          { backgroundColor: colors.button },
+          (!content.trim() || saving) && styles.disabled,
+        ]}
+        onPress={saveNote}
+        disabled={!content.trim() || saving}
+      >
+        <Text style={[styles.saveButtonText, { color: colors.buttonText }]}>
+          {saving ? 'SAVING...' : 'SAVE NOTE'}
+        </Text>
+      </Pressable>
+
+      <Text style={[styles.subheading, { color: colors.text }]}>Saved notes</Text>
+
+      {notes.length === 0 ? (
+        <Text style={[styles.emptyText, { color: colors.secondary }]}>
+          No saved notes yet.
+        </Text>
+      ) : (
+        <View style={styles.notesList}>
+          {notes.map((note) => (
+            <View key={note.id} style={[styles.noteCard, { backgroundColor: colors.card }]}>
+              <Text style={[styles.noteText, { color: colors.text }]}>{note.content}</Text>
             </View>
-          )}
-        </>
+          ))}
+        </View>
       )}
 
-      {!!message && <Text style={styles.error}>{message}</Text>}
+      {!!message && <Text style={styles.message}>{message}</Text>}
     </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: {
-    flex: 1,
-    backgroundColor: '#f2f2f2',
-  },
+  screen: { flex: 1 },
+  center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   container: {
     paddingHorizontal: 24,
     paddingTop: 52,
@@ -210,88 +379,56 @@ const styles = StyleSheet.create({
     maxWidth: 720,
     alignSelf: 'center',
   },
-  heading: {
-    fontSize: 30,
-    lineHeight: 38,
-    fontWeight: '700',
-    color: '#111111',
-    marginBottom: 1,
+  authContainer: {
+    width: '100%',
+    maxWidth: 480,
+    alignSelf: 'center',
+    marginTop: 100,
+    paddingHorizontal: 24,
+    gap: 16,
   },
-  input: {
-    minHeight: 136,
-    borderWidth: 1,
-    borderColor: '#bdbdbd',
-    borderRadius: 9,
-    padding: 16,
-    fontSize: 17,
-    lineHeight: 23,
-    backgroundColor: '#ffffff',
-    color: '#111111',
+  authHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
   },
+  heading: { fontSize: 30, lineHeight: 38, fontWeight: '700' },
+  subheading: { fontSize: 22, lineHeight: 28, fontWeight: '700', marginTop: 12 },
+  input: { minHeight: 52, borderWidth: 1, borderRadius: 8, padding: 14, fontSize: 16 },
+  noteInput: { minHeight: 136, borderWidth: 1, borderRadius: 9, padding: 16, fontSize: 17 },
   saveButton: {
-    minHeight: 42,
-    borderRadius: 2,
-    backgroundColor: '#262626',
+    minHeight: 44,
+    borderRadius: 3,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 16,
   },
-  saveButtonDisabled: {
-    backgroundColor: '#dedede',
-  },
-  saveButtonPressed: {
-    opacity: 0.78,
-  },
-  saveButtonText: {
-    fontSize: 14,
-    fontWeight: '600',
-    letterSpacing: 0.2,
-    color: '#ffffff',
-  },
-  saveButtonTextDisabled: {
-    color: '#929292',
-  },
-  subheading: {
-    fontSize: 22,
-    lineHeight: 28,
-    fontWeight: '700',
-    color: '#111111',
-    marginTop: 16,
-    marginBottom: 2,
-  },
-  notesList: {
-    gap: 16,
-  },
-  noteCard: {
-    paddingHorizontal: 18,
-    paddingVertical: 18,
+  saveButtonText: { fontSize: 14, fontWeight: '600' },
+  disabled: { opacity: 0.4 },
+  googleButton: {
+    minHeight: 48,
+    borderWidth: 1,
     borderRadius: 8,
-    backgroundColor: '#eef2f8',
-  },
-  noteText: {
-    fontSize: 16,
-    lineHeight: 24,
-    color: '#202020',
-  },
-  emptyText: {
-    fontSize: 16,
-    lineHeight: 23,
-    color: '#666666',
-    paddingHorizontal: 2,
-  },
-  loading: {
-    minHeight: 190,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 10,
   },
-  loadingText: {
-    fontSize: 14,
-    color: '#666666',
+  googleText: { fontSize: 16, fontWeight: '600' },
+  orText: { textAlign: 'center', fontSize: 13, fontWeight: '600' },
+  switchText: { textAlign: 'center', fontSize: 15, paddingVertical: 8 },
+  message: { color: '#dc4444', fontSize: 14, lineHeight: 21 },
+  header: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 12,
   },
-  error: {
-    color: '#b91c1c',
-    fontSize: 14,
-    lineHeight: 20,
-  },
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 14 },
+  themeButton: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8 },
+  logout: { fontSize: 14, fontWeight: '700', color: '#dc4444' },
+  userEmail: { fontSize: 14 },
+  notesList: { gap: 16 },
+  noteCard: { paddingHorizontal: 18, paddingVertical: 18, borderRadius: 8 },
+  noteText: { fontSize: 16, lineHeight: 24 },
+  emptyText: { fontSize: 16 },
 });
